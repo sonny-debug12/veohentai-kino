@@ -9,7 +9,10 @@
   "homepage": "https://github.com/sonny-debug12/veohentai-kino",
   "icon": "icon.png",
   "color": "#E23A5E",
-  "categories": ["anime", "adult"],
+  "categories": [
+    "anime",
+    "adult"
+  ],
   "hosts": [
     "veohentai.com",
     "*.veohentai.com",
@@ -41,6 +44,7 @@
     "search",
     "episodes",
     "resolve",
-    "screen"
+    "screen",
+    "storageLarge"
   ]
 }
