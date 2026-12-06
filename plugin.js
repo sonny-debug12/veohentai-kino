@@ -1357,48 +1357,84 @@ async function resolveHStream(seriesTitle, num) {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
+    .replace(/&amp;/g, " and ")
     .replace(/[^a-z0-9]+/g, " ")
-    .trim();
+    .trim()
+    .replace(/\s+/g, " ");
 
-  const queryTerms = [...new Set([
-    title,
-    title.replace(/[-_]+/g, " "),
-    normalize(title)
-  ].map(value => value.trim()).filter(Boolean))];
+  const wantedTokens = [...new Set(normalize(title).split(" ").filter(token => token.length > 1))];
+  if (!wantedTokens.length) throw new Error("Título de HStream no válido");
 
-  const candidates = new Map();
-  for (const term of queryTerms) {
-    const searchUrl = base + "/search?search=" + encodeURIComponent(term) + "&page=1";
-    const html = await getText(searchUrl, base + "/");
-    const cards = html.matchAll(/<div\s+wire:key="episode-(\d+)"[^>]*>([\s\S]*?)(?=<div\s+wire:key="episode-\d+"|$)/gi);
-    for (const card of cards) candidates.set(card[1], card[2]);
+  const queryTerms = [];
+  const addQuery = value => {
+    const term = String(value || "").trim();
+    if (term && !queryTerms.some(item => normalize(item) === normalize(term))) queryTerms.push(term);
+  };
+
+  addQuery(title);
+  addQuery(title.replace(/[-_]+/g, " "));
+  addQuery(normalize(title));
+  for (const token of wantedTokens) addQuery(token);
+  for (let i = 0; i < wantedTokens.length - 1; i++) {
+    addQuery(wantedTokens[i] + " " + wantedTokens[i + 1]);
   }
 
-  const wantedTokens = [...new Set(normalize(title).split(/\s+/).filter(Boolean))];
-  let bestMatch = null;
-
-  for (const block of candidates.values()) {
-    const heading = block.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
-    const link = block.match(/<a[^>]+href="([^"]+)"/i);
-    if (!heading || !link) continue;
-
-    const cardTitle = heading[1].replace(/<[^>]+>/g, " ")
-      .replace(/&amp;/g, "&").trim();
-    const numberMatch = cardTitle.match(/(?:-|episode|episodio)\s*0*(\d+)\s*$/i);
-    if (!numberMatch || Number(numberMatch[1]) !== episodeNumber) continue;
-
-    const seriesPart = cardTitle.replace(/(?:-|episode|episodio)\s*0*\d+\s*$/i, "").trim();
-    const foundTokens = new Set(normalize(seriesPart).split(/\s+/).filter(Boolean));
-    const matched = wantedTokens.filter(token => foundTokens.has(token)).length;
-    const score = wantedTokens.length ? matched / wantedTokens.length : 0;
-    const minimumScore = wantedTokens.length >= 4 ? 0.75 : 1;
-    if (score < minimumScore) continue;
-
-    if (!bestMatch || score > bestMatch.score) {
-      bestMatch = { url: new URL(link[1], base).href, title: seriesPart, score };
+  const candidates = new Map();
+  for (const term of queryTerms.slice(0, 10)) {
+    try {
+      const searchUrl = base + "/search?search=" + encodeURIComponent(term) + "&page=1";
+      const html = await getText(searchUrl, base + "/");
+      const cards = html.matchAll(/<div\s+wire:key="episode-(\d+)"[^>]*>([\s\S]*?)(?=<div\s+wire:key="episode-\d+"|$)/gi);
+      for (const card of cards) {
+        if (!candidates.has(card[1])) candidates.set(card[1], card[2]);
+      }
+    } catch (e) {
+      log("HStream búsqueda falló:", term, e.message);
     }
   }
 
+  let bestMatch = null;
+  for (const block of candidates.values()) {
+    const heading = block.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
+    const link = block.match(/<a[^>]+href=["']([^"']+)["']/i);
+    if (!heading || !link) continue;
+
+    const cardTitle = heading[1]
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&#0*39;/gi, "'")
+      .replace(/&quot;/gi, '"')
+      .trim();
+
+    const numberMatch = cardTitle.match(/(?:[-–—]\s*|(?:episode|episodio|ep)\s*[-:#]?\s*)0*(\d+)\s*$/i);
+    if (!numberMatch || Number(numberMatch[1]) !== episodeNumber) continue;
+
+    const seriesPart = cardTitle.slice(0, numberMatch.index).trim();
+    const foundTokens = [...new Set(normalize(seriesPart).split(" ").filter(token => token.length > 1))];
+    if (!foundTokens.length) continue;
+
+    const foundSet = new Set(foundTokens);
+    const matched = wantedTokens.filter(token => foundSet.has(token)).length;
+    if (!matched) continue;
+
+    const recall = matched / wantedTokens.length;
+    const precision = matched / foundTokens.length;
+    const exact = normalize(seriesPart) === normalize(title);
+    const compactExact = normalize(seriesPart).replace(/\s/g, "") === normalize(title).replace(/\s/g, "");
+    const score = exact || compactExact ? 1 : (recall * 0.7) + (precision * 0.3);
+    const minimumScore = wantedTokens.length === 1 ? 1 : wantedTokens.length === 2 ? 0.48 : 0.42;
+    if (score < minimumScore) continue;
+
+    if (!bestMatch || score > bestMatch.score ||
+        (score === bestMatch.score && foundTokens.length < bestMatch.tokenCount)) {
+      bestMatch = {
+        url: new URL(link[1], base).href,
+        title: seriesPart,
+        score,
+        tokenCount: foundTokens.length
+      };
+    }
+  }
   const episodeUrl = bestMatch ? bestMatch.url : "";
   if (bestMatch) log("HStream búsqueda:", bestMatch.title, "similitud", bestMatch.score.toFixed(2));
 
