@@ -29,7 +29,13 @@
     "*.arianathankspecial.com",
     "octopusmanifest.org",
     "*.octopusmanifest.org",
-    "susanexpectcare.com"
+    "susanexpectcare.com",
+    "hentaimama.io",
+    "*.hentaimama.io",
+    "hentaidoge.org",
+    "*.hentaidoge.org",
+    "gdvid.info",
+    "*.gdvid.info"
   ],
   "fetchHosts": "any",
   "streamHosts": "any",

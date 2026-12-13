@@ -34,6 +34,197 @@ async function getText(url, referer) {
   return r.text();
 }
 
+const HENTAI_MAMA_SITE = "https://hentaimama.io";
+
+function mamaQuality(src) {
+  const m = /(\d{3,4})p/i.exec(String(src.label || "") + " " + String(src.url || ""));
+  return m ? Number(m[1]) : 0;
+}
+
+function mamaSources(html) {
+  const out = [];
+  const match = /sources:\s*(\[[\s\S]*?\])\s*,\s*(?:tracks|advertising|\w+\s*:)/.exec(html) || /sources:\s*(\[[\s\S]*?\])/.exec(html);
+  if (!match) return out;
+  for (const item of match[1].matchAll(/\{[^{}]*\}/g)) {
+    const file = /["']?file["']?\s*:\s*["']([^"']+)["']/.exec(item[0]);
+    if (!file) continue;
+    const url = file[1].replace(/\\\//g, "/");
+    if (!/^https:\/\//i.test(url) || !/\.mp4(?:\?|$)/i.test(url)) continue;
+    const label = /["']?label["']?\s*:\s*["']([^"']+)["']/.exec(item[0]);
+    out.push({ url, label: label ? label[1] : "" });
+  }
+  return out;
+}
+
+function mamaDecode64(value) {
+  try {
+    const s = decodeURIComponent(value).replace(/-/g, "+").replace(/_/g, "/");
+    return atob(s + "=".repeat((4 - s.length % 4) % 4));
+  } catch { return ""; }
+}
+
+function mamaMirror(src) {
+  const encoded = /[?&]p=([^&]+)/.exec(src);
+  const path = encoded ? mamaDecode64(encoded[1]) : "";
+  const safePath = /^[\w\-./+ ()%]+$/.test(path) ? path.replace(/^\/+/, "") : "";
+  const kind = /[?&]dt_embed=([a-z0-9-]+)/i.exec(src);
+  if (kind) return { kind: kind[1].toLowerCase(), src, path: safePath };
+  if (/\/newjav\.php(?:\?|$)/i.test(src)) return { kind: "newjav", src, path: safePath };
+  return null;
+}
+
+async function resolveHentaiMama(seriesTitle, episodeNum) {
+  const title = String(seriesTitle || "").trim();
+  const num = Number(episodeNum) || 1;
+  if (!title) throw new Error("Falta el título para buscar en HentaiMama");
+
+  const norm = s => String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+  const wanted = norm(title);
+  const score = name => {
+    const candidateWords = norm(name).split(/\s+/).filter(Boolean);
+    const wantedWords = wanted.split(/\s+/).filter(Boolean);
+    const a = new Set(candidateWords);
+    const b = new Set(wantedWords);
+    let hit = 0;
+    for (const word of b) if (a.has(word)) hit++;
+    const originalScore = hit / Math.max(1, b.size);
+    const isPrefix = candidateWords.length > 0 &&
+      candidateWords.length <= wantedWords.length &&
+      candidateWords.every((word, index) => word === wantedWords[index]);
+    const isUsefulShortName =
+      (candidateWords.length === 1 && candidateWords[0].length >= 6) ||
+      (candidateWords.length >= 2 &&
+       candidateWords[0].length >= 2 &&
+       candidateWords.slice(1).every(word => word.length >= 3));
+    return Math.max(originalScore, isPrefix && isUsefulShortName ? 0.9 : 0);
+  };
+
+  const rawWords = title.split(/\s+/).filter(Boolean).filter(word => !/^(episode|episodio|capitulo|capítulo|ep\.?)$/i.test(word) && !/^\d+$/.test(word));
+  const words = rawWords.filter(word => !/^part$/i.test(word));
+  const originalQuery = words.slice(0, 3).join(" ");
+  const queries = [];
+  const addQuery = query => {
+    const q = String(query || "").trim();
+    if (q && !queries.includes(q)) queries.push(q);
+  };
+  addQuery(originalQuery);
+  addQuery(words[0]);
+
+  // Respaldo: conservar "Part" cuando forma parte del nombre y probar ventanas cortas.
+  if (rawWords.length >= 2 && /^part$/i.test(rawWords[1])) addQuery(rawWords.slice(0, 2).join(" "));
+  addQuery(words.slice(0, 2).join(" "));
+  for (let i = 1; i + 1 < words.length; i++) addQuery(words.slice(i, i + 2).join(" "));
+  addQuery(words.slice(-3).join(" "));
+  addQuery(words.slice(-2).join(" "));
+
+  const cards = [];
+  const addCards = html => {
+    for (const card of html.matchAll(/<article\b[^>]*class="[^"]*\bseries-card\b[^"]*"[^>]*>([\s\S]*?)<\/article>/gi)) {
+      const block = card[1];
+      const link = /<h3\b[^>]*class="[^"]*\bsc-title\b[^"]*"[^>]*>[\s\S]*?<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i.exec(block);
+      if (!link) continue;
+      const alt = /<div\b[^>]*class="[^"]*\bsc-alt\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(block);
+      const url = new URL(link[1], HENTAI_MAMA_SITE).href;
+      const fallbackName = new URL(url).pathname.split("/").filter(Boolean).at(-1).replace(/[-_]+/g, " ");
+      const name = clean(link[2] || alt?.[1] || "", 200) || fallbackName;
+      if (!cards.some(x => x.url === url)) cards.push({ name, url });
+    }
+  };
+
+  for (const query of queries) {
+    const searchUrl = HENTAI_MAMA_SITE + "/?s=" + encodeURIComponent(query);
+    const searchHtml = await getText(searchUrl);
+    addCards(searchHtml);
+    if (cards.some(card => score(card.name) >= 0.45)) break;
+  }
+  if (!cards.length) throw new Error("No se encontraron tarjetas de series en HentaiMama");
+  cards.sort((a, b) => score(b.name) - score(a.name));
+  if (score(cards[0].name) < 0.45) throw new Error("No hubo coincidencia fiable para la serie");
+  const seriesHtml = await getText(cards[0].url);
+  let episodeUrl = "";
+  for (const anchor of seriesHtml.matchAll(/<a\b[^>]*href=["']([^"']*\/episodes\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    const href = anchor[1];
+    const content = anchor[2];
+    const numberMatch = /(?:EP\s*|episode\s*)(\d+)/i.exec(content) || /(?:episode|episodio)[-\s_]*(\d+)/i.exec(href);
+    if (numberMatch && Number(numberMatch[1]) === num) {
+      episodeUrl = new URL(href, HENTAI_MAMA_SITE).href;
+      break;
+    }
+  }
+  if (!episodeUrl) throw new Error("HentaiMama no tiene el episodio " + num);
+
+  const episodeHtml = await getText(episodeUrl);
+  const id = /\ba:\s*["']?(\d+)/.exec(episodeHtml);
+  if (!/get_player_contents/.test(episodeHtml) || !id) throw new Error("No se encontró el reproductor de HentaiMama");
+
+  const candidates = [];
+  for (const tabId of [5, 3, 1]) {
+    try {
+      const body = new URLSearchParams({ action: "get_player_contents", a: id[1], i: String(tabId) });
+      const response = await kino.fetch(HENTAI_MAMA_SITE + "/wp-admin/admin-ajax.php", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Referer: episodeUrl,
+          "X-Requested-With": "XMLHttpRequest"
+        },
+        body: body.toString(),
+        timeoutMs: TIMEOUT
+      });
+      if (!response.ok) continue;
+      const frames = JSON.parse(await response.text());
+      const mirrors = (Array.isArray(frames) ? frames : [])
+        .map(frame => /src=["']([^"']+)["']/i.exec(String(frame)))
+        .filter(Boolean)
+        .map(match => {
+          try { return decodeURIComponent(match[1].replace(/&amp;|&#038;/gi, "&")); }
+          catch { return match[1]; }
+        })
+        .filter(url => /^https:\/\/hentaimama\.io\//i.test(url))
+        .map(mamaMirror)
+        .filter(Boolean);
+
+      for (const mirror of mirrors) {
+        if (["r2-mp4", "hls-mp4"].includes(mirror.kind)) {
+          try {
+            const html = await getText(mirror.src, episodeUrl);
+            candidates.push(...mamaSources(html).map(source => ({
+              ...source, hostRank: 0, referer: mirror.src
+            })));
+          } catch (error) { log("HentaiMama MP4:", error.message); }
+        } else if (mirror.kind === "newjav") {
+          try {
+            const html = await getText(mirror.src, episodeUrl);
+            candidates.push(...mamaSources(html).map(source => ({
+              ...source, hostRank: 2, referer: mirror.src
+            })));
+          } catch (error) { log("HentaiMama JavProvider:", error.message); }
+        title.split(' ').filter(Boolean).filter(word => !/^(part|episode|episodio|capitulo|capítulo|ep\.?)$/i.test(word) && !/^\d+/.test(word)).slice(0, 3).join(' ')
+          candidates.push({
+            url: "https://gdvid.info/" + mirror.path.replace(/^\/+/, ""),
+            label: "",
+            hostRank: 1
+          });
+        }
+      }
+    } catch (error) { log("HentaiMama pestaña " + tabId + ":", error.message); }
+  }
+  const unique = [...new Map(candidates.map(item => [item.url, item])).values()];
+  unique.sort((a, b) => mamaQuality(b) - mamaQuality(a) || a.hostRank - b.hostRank);
+  for (const candidate of unique) {
+    try {
+      log("HentaiMama probando:", candidate.url);
+      const probe = await kino.fetch(candidate.url, {
+        headers: { Range: "bytes=0-1", Referer: candidate.referer || episodeUrl },
+        timeoutMs: TIMEOUT
+      });
+      if (probe.status === 200 || probe.status === 206) {
+        return { url: candidate.url, mime: "video/mp4", label: "HentaiMama" };
+      }
+    } catch (error) { log("HentaiMama mirror falló:", error.message); }
+  }
+  throw new Error("No hay MP4 disponible en los mirrors de HentaiMama");
+}
 function abs(path) {
   return new URL(path, BASE).href;
 }
@@ -1100,12 +1291,13 @@ async function findHentailaSlug(title) {
 
   const queries = [
     title,
-    words.slice(0, 2).join(" ")
+    words.slice(0, 2).join(" "),
+    words.slice(0, 4).join(" ")
   ];
 
   let best = null;
 
-  for (const query of [...new Set(queries)]) {
+  for (const [queryIndex, query] of [...new Set(queries)].entries()) {
     const searchUrl =
       "https://www5.hentaila.com/catalogo?search=" +
       encodeURIComponent(query);
@@ -1134,11 +1326,14 @@ async function findHentailaSlug(title) {
       const candidateWords = hentailaWords(candidateTitle);
       if (!candidateWords.length) continue;
 
-      const matched = candidateWords.filter(
-        word => words.includes(word)
-      ).length;
+      const queryWords = queryIndex === 2 ? words.slice(0, 4) : words;
+      const matched = queryIndex === 2
+        ? queryWords.filter(word => candidateWords.includes(word)).length
+        : candidateWords.filter(word => words.includes(word)).length;
 
-      const score = matched / candidateWords.length;
+      const score = queryIndex === 2
+        ? matched / queryWords.length
+        : matched / candidateWords.length;
 
       if (!best || score > best.score) {
         best = {
@@ -1681,6 +1876,16 @@ async function resolveHentailaTv(slug, num, seriesTitle, subtitleOnly = false) {
 export async function resolve(ref) {
   const parts = String(ref || "").split("~");
 
+  // Servidor alternativo HentaiMama.
+  if (parts[0] === "hm" && parts[1] && parts[2]) {
+    try {
+      return await resolveHentaiMama(decodeURIComponent(parts.slice(2).join("~")), Number(parts[1]) || 1);
+    } catch (e) {
+      log("HentaiMama falló:", e.message);
+      throw kino.error("unavailable", e.message);
+    }
+  }
+
   // HStream: servidor alternativo final.
   if (parts[0] === "hs" && parts[1] && parts[2]) {
     try {
@@ -1798,6 +2003,10 @@ export async function resolve(ref) {
         ref: "t~" + slug + "~" + num
       });
       alternatives.push({
+        label: "HentaiMama",
+        ref: "hm~" + num + "~" + encodeURIComponent(slug.replace(/-/g, " "))
+      });
+      alternatives.push({
         label: "HStream",
         ref: "hs~" + num + "~" + encodeURIComponent(slug)
       });
@@ -1817,6 +2026,9 @@ export async function resolve(ref) {
         ...stream,
         label: "Hentaila TV",
         alternatives: [{
+          label: "HentaiMama",
+          ref: "hm~" + num + "~" + encodeURIComponent(slug.replace(/-/g, " "))
+        }, {
           label: "HStream",
           ref: "hs~" + num + "~" + encodeURIComponent(slug)
         }]
@@ -1826,11 +2038,18 @@ export async function resolve(ref) {
     }
 
     try {
+      const stream = await resolveHentaiMama(slug.replace(/-/g, " "), num);
+      return { ...stream, label: "HentaiMama" };
+    } catch (mamaError) {
+      log("HentaiMama falló:", mamaError.message);
+    }
+
+    try {
       const stream = await resolveHStream(slug.replace(/-/g, " "), num);
       return { ...stream, label: "HStream" };
     } catch (hsError) {
       log("HStream falló", hsError.message);
-      throw kino.error("unavailable", "Fallaron Hentaila.com, Hentaila.tv y HStream");
+      throw kino.error("unavailable", "Fallaron Hentaila.com, Hentaila.tv, HentaiMama y HStream");
     }
   }
 
@@ -1857,6 +2076,10 @@ export async function resolve(ref) {
       ref: "t~" + slug + "~" + num + "~" + encodeURIComponent(seriesTitle || slug.replace(/-/g, " "))
     });
     alternatives.push({
+      label: "HentaiMama",
+      ref: "hm~" + num + "~" + encodeURIComponent(seriesTitle || slug.replace(/-/g, " "))
+    });
+    alternatives.push({
       label: "HStream",
       ref: "hs~" + num + "~" + encodeURIComponent(seriesTitle || slug)
     });
@@ -1877,6 +2100,9 @@ try {
     ...stream,
     label: "Hentaila TV",
     alternatives: [{
+      label: "HentaiMama",
+      ref: "hm~" + num + "~" + encodeURIComponent(seriesTitle || slug.replace(/-/g, " "))
+    }, {
       label: "HStream",
       ref: "hs~" + num + "~" + encodeURIComponent(seriesTitle || slug)
     }]
@@ -1886,11 +2112,18 @@ try {
 }
 
 try {
+  const stream = await resolveHentaiMama(seriesTitle || slug.replace(/-/g, " "), num);
+  return { ...stream, label: "HentaiMama" };
+} catch (mamaError) {
+  log("HentaiMama falló:", mamaError.message);
+}
+
+try {
   const stream = await resolveHStream(seriesTitle || slug.replace(/-/g, " "), num);
   return { ...stream, label: "HStream" };
 } catch (hsError) {
   log("HStream falló: " + hsError.message);
-  throw kino.error("unavailable", "Fallaron Hentaila.com, Hentaila.tv y HStream");
+  throw kino.error("unavailable", "Fallaron Hentaila.com, Hentaila.tv, HentaiMama y HStream");
 }
 
 
