@@ -813,6 +813,12 @@ export async function getStudios() {
   return parseStudios(html);
 }
 
+async function getExplorePage(page = 1) {
+  const url = abs("/explorar/" + (page > 1 ? "?pagina=" + page : ""));
+  const html = await getText(url, BASE + "/");
+  const items = catalogItems(parseCards(html, url));
+  return { items, totalPages: items.length > 0 ? page + 1 : page };
+}
 async function getGenrePage(slug, page = 1) {
   const value = String(slug || "").trim();
   if (!/^[a-z0-9-]+$/i.test(value)) throw new Error("Genero no valido");
@@ -2138,11 +2144,12 @@ let genreCacheSlug = null;
 let studiosCache = null;
 let studioItemsCache = [];
 let studioCacheSlug = null;
+let exploreItemsCache = [];
 
 export async function screen({ state = {}, device = 'phone', size = 'compact' } = {}) {
   const isTv = device === 'tv';
   const cols = isTv ? 6 : { compact: 3, medium: 4, expanded: 5 };
-  const section = state.section === 'genres' ? 'genres' : state.section === 'studios' ? 'studios' : 'catalog';
+  const section = state.section === 'genres' ? 'genres' : state.section === 'studios' ? 'studios' : state.section === 'explore' ? 'explore' : 'catalog';
   const results = Array.isArray(state.results) ? state.results : [];
   const genres  = Array.isArray(state.genres) && state.genres.length > 0 ? state.genres : (genresCache || []);
   const genreItems = state.selectedGenre && genreCacheSlug === state.selectedGenre
@@ -2292,6 +2299,15 @@ export async function screen({ state = {}, device = 'phone', size = 'compact' } 
     } else {
       bodyChildren = [{ type: 'loading' }];
     }
+
+  } else if (section === 'explore') {
+    bodyChildren = exploreItemsCache.length
+      ? [{ type: 'list', columns: cols,
+          items: exploreItemsCache.map(item => ({ type: 'titleCard', item, size: 'medium' })),
+          onEndReached: state.exploreHasMore ? { event: 'explore-more' } : undefined,
+          loadingMore: state.exploreLoadingMore === true,
+          done: !state.exploreHasMore }]
+      : [{ type: 'loading' }];
   }
 
 
@@ -2321,6 +2337,7 @@ export async function screen({ state = {}, device = 'phone', size = 'compact' } 
           type: 'tabs',
           tabs: [
             { value: 'catalog', label: 'Catálogo' },
+            { value: 'explore', label: 'Explorar Hentai' },
             { value: 'genres', label: 'Géneros' },
             { value: 'studios', label: 'Estudios' }
           ],
@@ -2341,6 +2358,7 @@ export async function screen({ state = {}, device = 'phone', size = 'compact' } 
       onChanged: 'section',
       items: [
         { key: 'catalog', icon: 'home',  label: 'Catálogo', labelEn: 'Catalog' },
+        { key: 'explore', icon: 'list', label: 'Explorar Hentai', labelEn: 'Explore Hentai' },
         { key: 'genres',  icon: 'list',  label: 'Géneros',  labelEn: 'Genres'  },
         { key: 'studios', icon: 'list', label: 'Estudios', labelEn: 'Studios' }
       ]
@@ -2399,10 +2417,42 @@ export async function screenEvent({ name, value, arg, state = {} }) {
       }
       return { state: { ...base, genres: [], genresLoading: true } };
     }
+    if (value === 'explore') {
+      try {
+        const result = await getExplorePage(1);
+        exploreItemsCache = result.items;
+        return { state: { ...base, explorePage: 1, exploreHasMore: 1 < result.totalPages, exploreLoadingMore: false, exploreError: false } };
+      } catch (e) {
+        log('Carga de Explorar fallida', e.message);
+        exploreItemsCache = [];
+        return { state: { ...base, exploreHasMore: false, exploreLoadingMore: false, exploreError: true } };
+      }
+    }
     return { state: base };
   }
 
   // Tick del screen (`every`): trae los géneros sin retener el cambio de secciÃ³n
+  if (name === 'explore-more') {
+    if (state.exploreLoadingMore || !state.exploreHasMore) return null;
+    const page = Number(state.explorePage || 1) + 1;
+    try {
+      const result = await getExplorePage(page);
+      const existing = exploreItemsCache;
+      const seen = new Set(existing.map(item => item.id || item.ref || item.title));
+      const added = result.items.filter(item => {
+        const key = item.id || item.ref || item.title;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      exploreItemsCache = [...existing, ...added];
+      return { state: { ...state, explorePage: page, exploreHasMore: page < result.totalPages, exploreLoadingMore: false, exploreError: false } };
+    } catch (e) {
+      log('Carga adicional de Explorar fallida', e.message);
+      return { state: { ...state, exploreLoadingMore: false, exploreError: true }, toast: 'No se pudieron cargar más títulos.' };
+    }
+  }
+
   if (name === 'hydrate-genres') {
     if (Array.isArray(state.genres) && state.genres.length > 0) return null;
     try {
