@@ -876,9 +876,48 @@ export async function episodes(ref) {
 
     let overview = "";
     try {
-      overview = await getHentailaSynopsis(slug);
+      const raw = await getText(
+        HENTAILA_COM + "/media/" + slug + "/__data.json",
+        url
+      );
+      const parsed = JSON.parse(raw);
+
+      for (const node of parsed.nodes || []) {
+        const data = node && node.data;
+        if (!Array.isArray(data) || !data[0] || typeof data[0] !== "object") continue;
+
+        const mediaIndex = data[0].media;
+        if (!Number.isInteger(mediaIndex) || mediaIndex < 0 || mediaIndex >= data.length) continue;
+
+        const media = data[mediaIndex];
+        if (!media || typeof media !== "object") continue;
+
+        const mediaIdIndex = media.id;
+        if (Number.isInteger(mediaIdIndex) && mediaIdIndex >= 0 && mediaIdIndex < data.length) {
+          const mediaId = Number(data[mediaIdIndex]);
+
+          if (Number.isInteger(mediaId) && mediaId > 0) {
+            for (const episode of list) {
+              if (!Number.isInteger(episode.number) || episode.number < 1) continue;
+
+              episode.still =
+                "https://cdn.hentaila.com/screenshots/" +
+                mediaId + "/" + episode.number + ".jpg";
+            }
+          }
+        }
+
+        const synopsisIndex = media.synopsis;
+        if (Number.isInteger(synopsisIndex) && synopsisIndex >= 0 && synopsisIndex < data.length) {
+          const synopsis = data[synopsisIndex];
+          if (typeof synopsis === "string" && synopsis.trim()) {
+            overview = clean(synopsis, 3000);
+          }
+        }
+        break;
+      }
     } catch (e) {
-      log("Hentaila synopsis:", e.message);
+      log("Hentaila episode thumbnails:", e.message);
     }
 
     return {
@@ -899,7 +938,7 @@ export async function episodes(ref) {
 
   if (seriesEpisodesCache.has(slug)) return seriesEpisodesCache.get(slug);
 
-  const storedSeries = kino.storage.get("series:" + slug);
+  const storedSeries = kino.storage.get("series:thumbs5:" + slug);
   if (storedSeries) {
     try {
       const cachedSeries = JSON.parse(storedSeries);
@@ -1001,9 +1040,73 @@ export async function episodes(ref) {
   let overview = "";
   try {
     const episodeOneUrl = abs("/ver/" + slug + "-episodio-1/");
-    overview = extractVeoEpisodeDescription(
-      await getText(episodeOneUrl, BASE + "/")
-    );
+    const episodeOneHtml = await getText(episodeOneUrl, BASE + "/");
+
+    const episodeCards = parseCards(episodeOneHtml, episodeOneUrl);
+    const stillByNumber = new Map();
+
+    for (const card of episodeCards) {
+      const cardEpisode = splitEpisode(card.slug);
+      if (!cardEpisode || !card.poster) continue;
+
+      const candidate = cardEpisode.slug.replace(/[-_]/g, "").toLowerCase();
+      if (candidate !== normalizedSlug &&
+          !(candidate.startsWith(normalizedSlug) &&
+            /^\d+$/.test(candidate.slice(normalizedSlug.length)))) continue;
+
+      if (!stillByNumber.has(cardEpisode.num)) {
+        stillByNumber.set(cardEpisode.num, card.poster);
+      }
+    }
+
+    for (const episode of list) {
+      const still = stillByNumber.get(episode.number);
+      if (still) episode.still = still;
+    }
+
+    const missingStills = list.filter(episode => !episode.still);
+    for (let i = 0; i < missingStills.length; i += 4) {
+      const batch = missingStills.slice(i, i + 4);
+      await Promise.all(batch.map(async episode => {
+        try {
+          const episodeSlug =
+            episode.ref.split("~")[1] + "-episodio-" + episode.number;
+          const episodeUrl = abs("/ver/" + episodeSlug + "/");
+          const episodeHtml = await getText(episodeUrl, BASE + "/");
+          const ownCard = parseCards(episodeHtml, episodeUrl)
+            .find(card => card.slug === episodeSlug);
+
+          if (ownCard && ownCard.poster) {
+            episode.still = ownCard.poster;
+          }
+        } catch (e) {
+          log("VeoHentai still episodio " + episode.number + ":", e.message);
+        }
+      }));
+    }
+
+    if (list.length === 1 && !list[0].still) {
+      try {
+        const seriesUrl = abs("/serie/" + slug + "/");
+        const seriesHtml = await getText(seriesUrl, BASE + "/");
+        const imageTags = seriesHtml.match(/<img\b[^>]*>/gi) || [];
+        const backgroundTag = imageTags.find(tag => {
+          const classes = attr(tag, "class") || "";
+          return /\bobject-cover\b/.test(classes) &&
+            /\bopacity-45\b/.test(classes);
+        });
+        if (backgroundTag) {
+          const backgroundStill = validPoster(
+            attr(backgroundTag, "src"), seriesUrl
+          );
+          if (backgroundStill) list[0].still = backgroundStill;
+        }
+      } catch (e) {
+        log("VeoHentai still fondo serie:", e.message);
+      }
+    }
+
+    overview = extractVeoEpisodeDescription(episodeOneHtml);
   } catch (e) {
     log("VeoHentai synopsis:", e.message);
   }
@@ -1028,7 +1131,7 @@ export async function episodes(ref) {
   };
   seriesEpisodesCache.set(slug, result);
   try {
-    kino.storage.set("series:" + slug, JSON.stringify(result));
+    kino.storage.set("series:thumbs5:" + slug, JSON.stringify(result));
   } catch (e) {
     log("series storage write:", e.message);
   }
