@@ -1912,7 +1912,6 @@ async function resolveHStream(seriesTitle, num) {
 async function resolveHentailaTv(slug, num, seriesTitle, subtitleOnly = false) {
   let resolvedSlug = String(slug || "").replace(/\/+$/, "");
   if (seriesTitle && String(seriesTitle).trim()) {
-    let firstSearchFound = false;
     try {
       const searchUrl = HENTAILA_TV + "/?s=" + encodeURIComponent(String(seriesTitle).trim());
       const searchHtml = await getText(searchUrl, HENTAILA_TV + "/");
@@ -1922,61 +1921,13 @@ async function resolveHentailaTv(slug, num, seriesTitle, subtitleOnly = false) {
         try {
           const u = new URL(m[1], HENTAILA_TV);
           const found = u.pathname.match(/^\/ver\/([^/]+)\/?$/);
-          if (found) { resolvedSlug = found[1]; firstSearchFound = true; break; }
+          if (found) { resolvedSlug = found[1]; break; }
         } catch {}
       }
     } catch (e) { log("Búsqueda Hentaila.tv falló; se conserva slug original", e.message); }
-
-    if (!firstSearchFound) {
-      try {
-        const words = hentailaWords(seriesTitle);
-        const queries = [
-          words.slice(0, 2).join(" "),
-          words.slice(0, 4).join(" ")
-        ].filter(Boolean);
-
-        let best = null;
-        for (const query of [...new Set(queries)]) {
-          try {
-            const variantUrl = HENTAILA_TV + "/?s=" + encodeURIComponent(query);
-            const variantHtml = await getText(variantUrl, HENTAILA_TV + "/");
-            const variantRe = /href=["']([^"']+)["']/gi;
-            let match;
-
-            while ((match = variantRe.exec(variantHtml))) {
-              try {
-                const u = new URL(match[1], HENTAILA_TV);
-                const candidate = u.pathname.match(/^\/ver\/([^/]+)\/?$/);
-                if (!candidate) continue;
-
-                const candidateWords = hentailaWords(candidate[1].replace(/-/g, " "));
-                if (!candidateWords.length || !words.length) continue;
-
-                const matched = candidateWords.filter(word => words.includes(word)).length;
-                const score = matched / words.length;
-
-                if (!best || score > best.score) {
-                  best = { slug: candidate[1], score };
-                }
-              } catch {}
-            }
-          } catch (e) {
-            log("Hentaila.tv: falló variante de búsqueda", query, e.message);
-          }
-        }
-
-        if (best && best.score >= 0.6) {
-          resolvedSlug = best.slug;
-          log("Hentaila.tv: serie encontrada con variante", resolvedSlug, best.score);
-        } else {
-          log("Hentaila.tv: variantes sin coincidencia suficiente; se conserva slug original");
-        }
-      } catch (e) {
-        log("Hentaila.tv: falló búsqueda por variantes; se conserva slug original", e.message);
-      }
-    }
   }
-  const pageUrl =    HENTAILA_TV +
+  const pageUrl =
+    HENTAILA_TV +
     "/ver/" +
     resolvedSlug +
     "/episodio-" +
