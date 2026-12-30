@@ -1651,6 +1651,102 @@ function parseTvPlayer(html, pageUrl) {
 }
 
 
+async function resolveVeoHentaiIo(seriesTitle, episodeNum) {
+  const base = "https://veohentai.io";
+  const title = String(seriesTitle || "").trim();
+  const number = Number(episodeNum) || 1;
+  if (!title) throw new Error("Falta el título para buscar en VeoHentai.io");
+
+  const normalize = value => String(value || "")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/&amp;/g, " and ")
+    .replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+  const wanted = [...new Set(normalize(title).split(" ").filter(x => x.length > 1))];
+  if (!wanted.length) throw new Error("Título no válido para VeoHentai.io");
+
+  const queries = [];
+  const addQuery = value => {
+    const q = String(value || "").trim();
+    if (q && !queries.some(x => normalize(x) === normalize(q))) queries.push(q);
+  };
+  addQuery(title);
+  addQuery(title.replace(/[-_]+/g, " "));
+  for (const token of wanted) addQuery(token);
+  for (let i = 0; i < wanted.length - 1; i++) addQuery(wanted[i] + " " + wanted[i + 1]);
+
+  const candidates = new Map();
+  for (const query of queries.slice(0, 10)) {
+    try {
+      const searchUrl = base + "/?s=" + encodeURIComponent(query);
+      const html = await getText(searchUrl, base + "/");
+      const re = /href\s*=\s*(["'])([^"']+)\1/gi;
+      let m;
+      while ((m = re.exec(html))) {
+        try {
+          const url = new URL(m[2].replace(/&amp;/g, "&"), base);
+          const ep = url.pathname.match(/^\/([^/]+)-episodio-0*(\d+)\/?$/i);
+          if (!ep || Number(ep[2]) !== number || url.hostname !== "veohentai.io") continue;
+          const seriesSlug = ep[1].replace(/-+$/, "");
+          const found = normalize(seriesSlug.replace(/-/g, " ")).split(" ").filter(x => x.length > 1);
+          const foundSet = new Set(found);
+          const matched = wanted.filter(x => foundSet.has(x)).length;
+          if (!matched) continue;
+          const recall = matched / wanted.length;
+          const precision = matched / Math.max(1, found.length);
+          const exact = normalize(seriesSlug.replace(/-/g, " ")) === normalize(title);
+          const score = exact ? 1 : recall * 0.7 + precision * 0.3;
+          if (score >= (wanted.length === 1 ? 0.45 : 0.38)) {
+            candidates.set(url.href, { url: url.href, score });
+          }
+        } catch {}
+      }
+    } catch (e) {
+      log("VeoHentai.io búsqueda falló:", query, e.message);
+    }
+  }
+
+  const best = [...candidates.values()].sort((a, b) => b.score - a.score)[0];
+  if (!best) throw new Error("VeoHentai.io no encontró el episodio " + number);
+
+  const page = await getText(best.url, base + "/");
+  const sources = [];
+  const sourceRe = /<(?:source|video)\b[^>]*>/gi;
+  let sm;
+  while ((sm = sourceRe.exec(page))) {
+    const tag = sm[0];
+    let src = attr(tag, "src");
+    if (!src) continue;
+    src = new URL(src.replace(/&amp;/g, "&"), best.url).href;
+    if (!/^https?:\/\//i.test(src) || !/\.mp4(?:[?#]|$)/i.test(src)) continue;
+    const size = Number(attr(tag, "size")) || Number((src.match(/(?:_|\/)(2160|1080|720)(?:p)?\.mp4/i) || [])[1]) || 0;
+    sources.push({ url: src, quality: size });
+  }
+  const unique = [...new Map(sources.map(x => [x.url, x])).values()]
+    .sort((a, b) => (b.quality || 0) - (a.quality || 0));
+  if (!unique.length) throw new Error("VeoHentai.io no entregó fuentes MP4");
+
+  let lastError = "";
+  for (const source of unique) {
+    try {
+      const headers = { Referer: best.url, Origin: base, Range: "bytes=0-1" };
+      const probe = await kino.fetch(source.url, { headers, maxBytes: 2, timeoutMs: TIMEOUT });
+      if (!probe.ok) throw new Error("HTTP " + probe.status);
+      const quality = source.quality ? source.quality + "p" : "Auto";
+      log("VeoHentai.io listo:", quality, best.url);
+      return {
+        url: source.url,
+        mime: "video/mp4",
+        label: "VeoHentai.io " + quality,
+        headers: { Referer: best.url, Origin: base }
+      };
+    } catch (e) {
+      lastError = e.message;
+      log("VeoHentai.io fuente falló:", source.quality, e.message);
+    }
+  }
+  throw new Error("VeoHentai.io no pudo reproducir ninguna calidad: " + lastError);
+}
+
 async function resolveHStream(seriesTitle, num) {
   const title = String(seriesTitle || "").trim();
   const episodeNumber = Number(num) || 1;
@@ -1816,6 +1912,7 @@ async function resolveHStream(seriesTitle, num) {
 async function resolveHentailaTv(slug, num, seriesTitle, subtitleOnly = false) {
   let resolvedSlug = String(slug || "").replace(/\/+$/, "");
   if (seriesTitle && String(seriesTitle).trim()) {
+    let firstSearchFound = false;
     try {
       const searchUrl = HENTAILA_TV + "/?s=" + encodeURIComponent(String(seriesTitle).trim());
       const searchHtml = await getText(searchUrl, HENTAILA_TV + "/");
@@ -1825,13 +1922,61 @@ async function resolveHentailaTv(slug, num, seriesTitle, subtitleOnly = false) {
         try {
           const u = new URL(m[1], HENTAILA_TV);
           const found = u.pathname.match(/^\/ver\/([^/]+)\/?$/);
-          if (found) { resolvedSlug = found[1]; break; }
+          if (found) { resolvedSlug = found[1]; firstSearchFound = true; break; }
         } catch {}
       }
     } catch (e) { log("Búsqueda Hentaila.tv falló; se conserva slug original", e.message); }
+
+    if (!firstSearchFound) {
+      try {
+        const words = hentailaWords(seriesTitle);
+        const queries = [
+          words.slice(0, 2).join(" "),
+          words.slice(0, 4).join(" ")
+        ].filter(Boolean);
+
+        let best = null;
+        for (const query of [...new Set(queries)]) {
+          try {
+            const variantUrl = HENTAILA_TV + "/?s=" + encodeURIComponent(query);
+            const variantHtml = await getText(variantUrl, HENTAILA_TV + "/");
+            const variantRe = /href=["']([^"']+)["']/gi;
+            let match;
+
+            while ((match = variantRe.exec(variantHtml))) {
+              try {
+                const u = new URL(match[1], HENTAILA_TV);
+                const candidate = u.pathname.match(/^\/ver\/([^/]+)\/?$/);
+                if (!candidate) continue;
+
+                const candidateWords = hentailaWords(candidate[1].replace(/-/g, " "));
+                if (!candidateWords.length || !words.length) continue;
+
+                const matched = candidateWords.filter(word => words.includes(word)).length;
+                const score = matched / words.length;
+
+                if (!best || score > best.score) {
+                  best = { slug: candidate[1], score };
+                }
+              } catch {}
+            }
+          } catch (e) {
+            log("Hentaila.tv: falló variante de búsqueda", query, e.message);
+          }
+        }
+
+        if (best && best.score >= 0.6) {
+          resolvedSlug = best.slug;
+          log("Hentaila.tv: serie encontrada con variante", resolvedSlug, best.score);
+        } else {
+          log("Hentaila.tv: variantes sin coincidencia suficiente; se conserva slug original");
+        }
+      } catch (e) {
+        log("Hentaila.tv: falló búsqueda por variantes; se conserva slug original", e.message);
+      }
+    }
   }
-  const pageUrl =
-    HENTAILA_TV +
+  const pageUrl =    HENTAILA_TV +
     "/ver/" +
     resolvedSlug +
     "/episodio-" +
@@ -1995,6 +2140,17 @@ export async function resolve(ref) {
     }
   }
 
+  // Servidor alternativo VeoHentai.io.
+  if (parts[0] === "vhio" && parts[1] && parts[2]) {
+    try {
+      const title = decodeURIComponent(parts.slice(2).join("~"));
+      return await resolveVeoHentaiIo(title, Number(parts[1]) || 1);
+    } catch (e) {
+      log("VeoHentai.io falló:", e.message);
+      throw kino.error("unavailable", e.message);
+    }
+  }
+
   // HStream: servidor alternativo final.
   if (parts[0] === "hs" && parts[1] && parts[2]) {
     try {
@@ -2088,9 +2244,14 @@ export async function resolve(ref) {
         seriesTitle
       );
 
+      const alternatives = [{
+        label: "VeoHentai.io",
+        ref: "vhio~" + (Number(parts[2]) || 1) + "~" + encodeURIComponent(seriesTitle || parts[1].replace(/-/g, " "))
+      }];
       return {
         ...stream,
-        label: "Hentaila TV"
+        label: "Hentaila TV",
+        alternatives
       };
     } catch (e) {
       log("Hentaila.tv fallÃ³", e.message);
@@ -2102,6 +2263,8 @@ export async function resolve(ref) {
   if (parts[0] === "he" && parts[1]) {
     const slug = parts[1];
     const num = Number(parts[2]) || 1;
+    let seriesTitle = "";
+    try { seriesTitle = parts[3] ? decodeURIComponent(parts.slice(3).join("~")) : ""; } catch {}
 
     try {
       const stream = await resolveHentailaCom(slug, num);
@@ -2110,6 +2273,10 @@ export async function resolve(ref) {
       alternatives.push({
         label: "Hentaila.tv",
         ref: "t~" + slug + "~" + num
+      });
+      alternatives.push({
+        label: "VeoHentai.io",
+        ref: "vhio~" + num + "~" + encodeURIComponent(seriesTitle || slug.replace(/-/g, " "))
       });
       alternatives.push({
         label: "HentaiMama",
@@ -2135,6 +2302,9 @@ export async function resolve(ref) {
         ...stream,
         label: "Hentaila TV",
         alternatives: [{
+          label: "VeoHentai.io",
+          ref: "vhio~" + num + "~" + encodeURIComponent(seriesTitle || slug.replace(/-/g, " "))
+        }, {
           label: "HentaiMama",
           ref: "hm~" + num + "~" + encodeURIComponent(slug.replace(/-/g, " "))
         }, {
@@ -2144,6 +2314,13 @@ export async function resolve(ref) {
       };
     } catch (tvError) {
       log("Hentaila.tv falló", tvError.message);
+    }
+
+    try {
+      const stream = await resolveVeoHentaiIo(seriesTitle || slug.replace(/-/g, " "), num);
+      return { ...stream, label: stream.label || "VeoHentai.io" };
+    } catch (vhioError) {
+      log("VeoHentai.io falló:", vhioError.message);
     }
 
     try {
@@ -2185,6 +2362,10 @@ export async function resolve(ref) {
       ref: "t~" + slug + "~" + num + "~" + encodeURIComponent(seriesTitle || slug.replace(/-/g, " "))
     });
     alternatives.push({
+      label: "VeoHentai.io",
+      ref: "vhio~" + num + "~" + encodeURIComponent(seriesTitle || slug.replace(/-/g, " "))
+    });
+    alternatives.push({
       label: "HentaiMama",
       ref: "hm~" + num + "~" + encodeURIComponent(seriesTitle || slug.replace(/-/g, " "))
     });
@@ -2209,6 +2390,9 @@ try {
     ...stream,
     label: "Hentaila TV",
     alternatives: [{
+      label: "VeoHentai.io",
+      ref: "vhio~" + num + "~" + encodeURIComponent(seriesTitle || slug.replace(/-/g, " "))
+    }, {
       label: "HentaiMama",
       ref: "hm~" + num + "~" + encodeURIComponent(seriesTitle || slug.replace(/-/g, " "))
     }, {
@@ -2218,6 +2402,13 @@ try {
   };
 } catch (tvError) {
   log("Hentaila.tv falló: " + tvError.message);
+}
+
+try {
+  const stream = await resolveVeoHentaiIo(seriesTitle || slug.replace(/-/g, " "), num);
+  return { ...stream, label: stream.label || "VeoHentai.io" };
+} catch (vhioError) {
+  log("VeoHentai.io falló:", vhioError.message);
 }
 
 try {
